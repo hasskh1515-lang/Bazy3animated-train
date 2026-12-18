@@ -1,0 +1,190 @@
+name: Build Bazresyar 3 Reminders Android APK
+on:
+  workflow_dispatch: null
+  push:
+    branches:
+    - main
+    - master
+permissions:
+  contents: read
+concurrency:
+  group: bazresyar-android-${{ github.ref }}
+  cancel-in-progress: !!bool 'true'
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - name: Checkout source
+      uses: actions/checkout@v4
+    - name: Detect or extract project root
+      shell: bash
+      run: "set -euo pipefail\nif [ -f package.json ]; then\n  APP_DIR=\"$GITHUB_WORKSPACE\"\nelif [ -f bazresyar-next/package.json\
+        \ ]; then\n  APP_DIR=\"$GITHUB_WORKSPACE/bazresyar-next\"\nelse\n  python3 - <<'PYROOT'\nimport os, pathlib, zipfile,\
+        \ sys\nworkspace = pathlib.Path(os.environ[\"GITHUB_WORKSPACE\"])\nexcluded = {\".git\", \"node_modules\", \".gradle\"\
+        }\n\n# First accept a checked-in project folder, including this release's folder name.\nproject_dirs = []\nfor path\
+        \ in workspace.rglob(\"package.json\"):\n    rel = path.relative_to(workspace)\n    if any(part in excluded for part\
+        \ in rel.parts):\n        continue\n    project_dirs.append(path.parent)\nif project_dirs:\n    project_dirs.sort(key=lambda\
+        \ p: (len(p.relative_to(workspace).parts), str(p)))\n    project_dir = project_dirs[0]\n    with open(os.environ[\"\
+        GITHUB_ENV\"], \"a\", encoding=\"utf-8\") as env:\n        env.write(f\"APP_DIR={project_dir}\\n\")\n    print(f\"\
+        Using checked-in project directory: {project_dir}\")\nelse:\n    # Otherwise accept a source ZIP anywhere in the repository.\n\
+        \    archives = []\n    for archive in workspace.rglob(\"*.zip\"):\n        if any(part in excluded for part in archive.relative_to(workspace).parts):\n\
+        \            continue\n        try:\n            with zipfile.ZipFile(archive) as z:\n                names = z.namelist()\n\
+        \                packages = [n for n in names if pathlib.PurePosixPath(n).name == \"package.json\"]\n            \
+        \    if packages:\n                    packages.sort(key=lambda n: (len(pathlib.PurePosixPath(n).parts), n))\n   \
+        \                 archives.append((archive, packages[0]))\n        except zipfile.BadZipFile:\n            continue\n\
+        \    if not archives:\n        print(\"::error::Source project not found. Upload the Bazresyar 3.2.10 source ZIP to\
+        \ the repository (preferably its root), or extract its contents so package.json is present.\")\n        for path in\
+        \ sorted(workspace.iterdir()):\n            print(path.name)\n        sys.exit(1)\n    # Prefer the current multi-search\
+        \ release explicitly. Older source ZIPs may\n    # remain in the repository; alphabetical selection can silently build\
+        \ an old release.\n    def archive_priority(item):\n        name = item[0].name.lower()\n        if \"bazresyar-version-3\"\
+        \ in name or \"bazresyar-v3\" in name: return (0, name)\n        if \"bazresyar-version-2\" in name or \"bazresyar-v2\"\
+        \ in name: return (1, name)\n        if \"attachment-layout-fix\" in name: return (2, name)\n        if \"jalali\"\
+        \ in name: return (3, name)\n        if \"referral-multi-search\" in name: return (4, name)\n        if \"3.2.10\"\
+        \ in name: return (5, name)\n        if \"bazresyar\" in name: return (6, name)\n        return (7, name)\n    archive,\
+        \ package_path = sorted(archives, key=archive_priority)[0]\n    destination = pathlib.Path(os.environ[\"RUNNER_TEMP\"\
+        ]) / \"bazresyar-source\"\n    destination.mkdir(parents=True, exist_ok=True)\n    with zipfile.ZipFile(archive) as\
+        \ z:\n        for info in z.infolist():\n            target = (destination / info.filename).resolve()\n          \
+        \  if destination.resolve() not in target.parents and target != destination.resolve():\n                raise SystemExit(f\"\
+        Unsafe ZIP path: {info.filename}\")\n        z.extractall(destination)\n    project_rel = pathlib.PurePosixPath(package_path).parent.as_posix()\n\
+        \    project_dir = destination if project_rel == \".\" else destination / project_rel\n    if not (project_dir / \"\
+        package.json\").is_file():\n        raise SystemExit(\"Extracted archive does not contain package.json at detected\
+        \ project root.\")\n    with open(os.environ[\"GITHUB_ENV\"], \"a\", encoding=\"utf-8\") as env:\n        env.write(f\"\
+        APP_DIR={project_dir}\\n\")\n    print(f\"Extracted {archive.name} to {project_dir}\")\nPYROOT\nfi\nif [ -z \"${APP_DIR:-}\"\
+        \ ]; then\n  APP_DIR=\"$(grep '^APP_DIR=' \"$GITHUB_ENV\" | tail -1 | cut -d= -f2-)\"\nelse\n  echo \"APP_DIR=$APP_DIR\"\
+        \ >> \"$GITHUB_ENV\"\nfi\ntest -f \"$APP_DIR/package.json\"\necho \"Using project root: $APP_DIR\"\nfind \"$APP_DIR\"\
+        \ -maxdepth 2 -type f | sort | head -80\n"
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: 22
+    - name: Set up Java
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '21'
+    - name: Install dependencies
+      shell: bash
+      run: "set -euo pipefail\nif [ -f package-lock.json ]; then\n  npm ci --no-audit --no-fund\nelse\n  npm install --no-audit\
+        \ --no-fund\nfi\n"
+      working-directory: ${{ env.APP_DIR }}
+    - name: Validate source
+      run: npm run check
+      working-directory: ${{ env.APP_DIR }}
+    - name: Run domain tests
+      run: npm test
+      working-directory: ${{ env.APP_DIR }}
+    - name: Build web application
+      run: npm run build
+      working-directory: ${{ env.APP_DIR }}
+    - name: Generate Android project if missing
+      shell: bash
+      run: "set -euo pipefail\nif [ ! -d android ]; then\n  npx cap add android\nfi\n"
+      working-directory: ${{ env.APP_DIR }}
+    - name: Install native Android premises folder picker
+      shell: bash
+      run: "set -Eeuo pipefail\n          set -x\n          trap 'rc=$?; echo \"::error::Folder picker setup failed at script\
+        \ line ${LINENO}; exit code ${rc}\"; echo \"Current directory: $(pwd)\"; echo \"Detected package: ${PACKAGE:-not-set}\"\
+        ; echo \"Java directory: ${JAVA_DIR:-not-set}\"; exit \"$rc\"' ERR\necho \"Detecting Android package namespace...\"\
+        \nPACKAGE=$(python3 - <<'PYNS'\nimport json, pathlib, re, sys\ngradle_files = [pathlib.Path(\"android/app/build.gradle\"\
+        ), pathlib.Path(\"android/app/build.gradle.kts\")]\ngradle_text = \"\\n\".join(p.read_text(encoding=\"utf-8\") for\
+        \ p in gradle_files if p.exists())\nmatch = re.search(r\"\\bnamespace\\s*(?:=\\s*)?['\\\"]([^'\\\"]+)['\\\"]\", gradle_text)\n\
+        package = match.group(1) if match else \"\"\nif not package:\n    config = pathlib.Path(\"capacitor.config.json\"\
+        )\n    if config.exists():\n        try:\n            package = json.loads(config.read_text(encoding=\"utf-8\")).get(\"\
+        appId\", \"\")\n        except Exception as exc:\n            print(f\"Could not read capacitor.config.json: {exc}\"\
+        , file=sys.stderr)\nif not package or not re.fullmatch(r\"[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+\", package):\n\
+        \    print(\"::error::Could not determine a valid Android namespace.\", file=sys.stderr)\n    print(\"Gradle files\
+        \ checked: \" + \", \".join(str(p) for p in gradle_files), file=sys.stderr)\n    print(\"Gradle namespace text: \"\
+        \ + repr(gradle_text[:1000]), file=sys.stderr)\n    sys.exit(1)\nprint(package)\nPYNS\n)\necho \"Using Android package:\
+        \ $PACKAGE\"\nJAVA_DIR=\"android/app/src/main/java/$(echo \"$PACKAGE\" | tr . /)\"\nmkdir -p \"$JAVA_DIR\"\ncat >\
+        \ \"$JAVA_DIR/FolderPickerPlugin.java\" <<'JAVA'\npackage __PACKAGE__;\nimport android.app.Activity;\nimport android.content.Intent;\n\
+        import android.database.Cursor;\nimport android.net.Uri;\nimport android.provider.DocumentsContract;\nimport android.util.Base64;\n\
+        import androidx.activity.result.ActivityResult;\nimport com.getcapacitor.JSArray;\nimport com.getcapacitor.JSObject;\n\
+        import com.getcapacitor.Plugin;\nimport com.getcapacitor.PluginCall;\nimport com.getcapacitor.PluginMethod;\nimport\
+        \ com.getcapacitor.annotation.ActivityCallback;\nimport com.getcapacitor.annotation.CapacitorPlugin;\nimport java.io.ByteArrayOutputStream;\n\
+        import java.io.InputStream;\n@CapacitorPlugin(name = \"FolderPicker\")\npublic class FolderPickerPlugin extends Plugin\
+        \ {\n  private static final String PREFS=\"bazresyar_folder_picker\", TREE=\"premises_tree_uri\";\n  @PluginMethod\
+        \ public void pickDirectory(PluginCall call){ Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE); i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);\
+        \ startActivityForResult(call,i,\"handleDirectoryResult\"); }\n  @ActivityCallback private void handleDirectoryResult(PluginCall\
+        \ call, ActivityResult result){ if(call==null)return; if(result.getResultCode()!=Activity.RESULT_OK||result.getData()==null||result.getData().getData()==null){call.reject(\"\
+        انتخاب پوشه لغو شد\");return;} Uri tree=result.getData().getData(); try{int f=result.getData().getFlags()&(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION);getContext().getContentResolver().takePersistableUriPermission(tree,f);getContext().getSharedPreferences(PREFS,0).edit().putString(TREE,tree.toString()).apply();JSObject\
+        \ o=new JSObject();o.put(\"uri\",tree.toString());o.put(\"name\",displayName(tree));call.resolve(o);}catch(Exception\
+        \ e){call.reject(\"نگهداری دسترسی پوشه ناموفق بود\",e);} }\n  private Uri tree() throws Exception{String s=getContext().getSharedPreferences(PREFS,0).getString(TREE,null);if(s==null)throw\
+        \ new Exception(\"ابتدا پوشه اماکن را انتخاب کنید\");return Uri.parse(s);}\n  private String displayName(Uri t){Cursor\
+        \ c=null;try{String id=DocumentsContract.getTreeDocumentId(t);Uri d=DocumentsContract.buildDocumentUriUsingTree(t,id);c=getContext().getContentResolver().query(d,new\
+        \ String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME},null,null,null);if(c!=null&&c.moveToFirst())return c.getString(0);}catch(Exception\
+        \ ignored){}finally{if(c!=null)c.close();}return \"پوشه انتخاب‌شده\";}\n  @PluginMethod public void listFiles(PluginCall\
+        \ call){try{Uri t=tree();JSArray a=new JSArray();walk(t,DocumentsContract.getTreeDocumentId(t),\"\",a,0);JSObject\
+        \ o=new JSObject();o.put(\"rootName\",displayName(t));o.put(\"files\",a);call.resolve(o);}catch(Exception e){call.reject(\"\
+        خواندن زیرپوشه‌های اماکن ناموفق بود\",e);} }\n  private void walk(Uri t,String parent,String prefix,JSArray out,int\
+        \ depth)throws Exception{if(depth>30)return;Uri children=DocumentsContract.buildChildDocumentsUriUsingTree(t,parent);Cursor\
+        \ c=getContext().getContentResolver().query(children,new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,DocumentsContract.Document.COLUMN_DISPLAY_NAME,DocumentsContract.Document.COLUMN_MIME_TYPE,DocumentsContract.Document.COLUMN_SIZE},null,null,null);if(c==null)return;try{while(c.moveToNext()){String\
+        \ id=c.getString(0),name=c.getString(1),mime=c.getString(2),rel=prefix.isEmpty()?name:prefix+\"/\"+name;if(DocumentsContract.Document.MIME_TYPE_DIR.equals(mime))walk(t,id,rel,out,depth+1);else{JSObject\
+        \ x=new JSObject();x.put(\"name\",name);x.put(\"relativePath\",rel);x.put(\"uri\",DocumentsContract.buildDocumentUriUsingTree(t,id).toString());x.put(\"\
+        mimeType\",mime);x.put(\"size\",c.isNull(3)?0:c.getLong(3));x.put(\"isDirectory\",false);out.put(x);}}}finally{c.close();}}\n\
+        \  @PluginMethod public void readFile(PluginCall call){String u=call.getString(\"uri\");if(u==null){call.reject(\"\
+        نشانی فایل مشخص نیست\");return;}try(InputStream in=getContext().getContentResolver().openInputStream(Uri.parse(u));ByteArrayOutputStream\
+        \ out=new ByteArrayOutputStream()){if(in==null)throw new Exception(\"فایل قابل خواندن نیست\");byte[] b=new byte[65536];int\
+        \ n;while((n=in.read(b))>0)out.write(b,0,n);JSObject r=new JSObject();r.put(\"base64\",Base64.encodeToString(out.toByteArray(),Base64.NO_WRAP));r.put(\"\
+        mimeType\",getContext().getContentResolver().getType(Uri.parse(u)));call.resolve(r);}catch(Exception e){call.reject(\"\
+        خواندن فایل پیوست ناموفق بود\",e);} }\n}\nJAVA\npython3 -c 'from pathlib import Path; import sys; p=Path(sys.argv[1]);\
+        \ t=p.read_text(encoding=\"utf-8\"); old=\"package __PACKAGE__;\"; assert old in t, \"package placeholder missing\"\
+        ; p.write_text(t.replace(old, \"package \"+sys.argv[2]+\";\", 1), encoding=\"utf-8\")' \"$JAVA_DIR/FolderPickerPlugin.java\"\
+        \ \"$PACKAGE\"\nACTIVITY=\"android/app/src/main/java/$(echo \"$PACKAGE\" | tr . /)/MainActivity.java\"\nmkdir -p \"\
+        $(dirname \"$ACTIVITY\")\"\n# Generate a deterministic Java entry activity. Do not patch template text:\n# Capacitor\
+        \ templates differ, and fragile text substitutions caused the prior failure.\nKOTLIN_ACTIVITY=\"$(dirname \"$ACTIVITY\"\
+        )/MainActivity.kt\"\nif [ -f \"$KOTLIN_ACTIVITY\" ]; then\n  echo \"Removing generated Kotlin MainActivity in favor\
+        \ of the registered Java entry point.\"\n  rm -f \"$KOTLIN_ACTIVITY\"\nfi\ncat > \"$ACTIVITY\" <<JAVA_ACTIVITY\npackage\
+        \ $PACKAGE;\n\nimport android.os.Bundle;\nimport com.getcapacitor.BridgeActivity;\n\npublic class MainActivity extends\
+        \ BridgeActivity {\n    @Override\n    public void onCreate(Bundle savedInstanceState) {\n        registerPlugin(FolderPickerPlugin.class);\n\
+        \        super.onCreate(savedInstanceState);\n    }\n}\nJAVA_ACTIVITY\necho \"Generated MainActivity:\"\ncat \"$ACTIVITY\"\
+        \ngrep -Fq 'androidx.activity.result.ActivityResult' \"$JAVA_DIR/FolderPickerPlugin.java\"\ngrep -Fq 'registerPlugin(FolderPickerPlugin.class)'\
+        \ \"$ACTIVITY\"\ngrep -Fq 'void onCreate' \"$ACTIVITY\"\ngrep -Fq \"package $PACKAGE;\" \"$ACTIVITY\"\ntest -s \"\
+        $JAVA_DIR/FolderPickerPlugin.java\"\necho \"Native SAF folder picker installed and registration verified at $JAVA_DIR.\"\
+        \n"
+      working-directory: ${{ env.APP_DIR }}
+    - name: Install Bazresyar version 3 launcher icons
+      shell: bash
+      run: "set -euo pipefail\nRES=\"android/app/src/main/res\"\nfor source in public/assets/android-icons/mipmap-*; do\n\
+        \  [ -d \"$source\" ] || continue\n  target=\"$RES/$(basename \"$source\")\"\n  mkdir -p \"$target\"\n  cp \"$source\"\
+        /* \"$target/\"\ndone\nmkdir -p \"$RES/values\" \"$RES/mipmap-anydpi-v26\"\ncp public/assets/android-icons/values/ic_launcher_background.xml\
+        \ \"$RES/values/\"\ncp public/assets/android-icons/mipmap-anydpi-v26/ic_launcher.xml \"$RES/mipmap-anydpi-v26/\"\n\
+        cp public/assets/android-icons/mipmap-anydpi-v26/ic_launcher_round.xml \"$RES/mipmap-anydpi-v26/\"\ntest -s \"$RES/mipmap-xxxhdpi/ic_launcher.png\"\
+        \ntest -s \"$RES/mipmap-anydpi-v26/ic_launcher.xml\"\necho \"Custom Bazresyar version 3 launcher icons installed.\"\
+        \n"
+      working-directory: ${{ env.APP_DIR }}
+    - name: Ensure Android location permissions
+      shell: bash
+      run: "set -euo pipefail\npython3 - <<'PYMANIFEST'\nimport pathlib, xml.etree.ElementTree as ET\nmanifest = pathlib.Path(\"\
+        android/app/src/main/AndroidManifest.xml\")\nif not manifest.is_file():\n    raise SystemExit(f\"Android manifest\
+        \ not found: {manifest}\")\ntree = ET.parse(manifest)\nroot = tree.getroot()\nandroid = \"http://schemas.android.com/apk/res/android\"\
+        \nET.register_namespace(\"android\", android)\nexisting = {node.get(f\"{{{android}}}name\") for node in root.findall(\"\
+        uses-permission\")}\nfor name in (\"android.permission.ACCESS_FINE_LOCATION\", \"android.permission.ACCESS_COARSE_LOCATION\"\
+        , \"android.permission.POST_NOTIFICATIONS\"):\n    if name not in existing:\n        ET.SubElement(root, \"uses-permission\"\
+        , {f\"{{{android}}}name\": name})\ntree.write(manifest, encoding=\"utf-8\", xml_declaration=True)\nprint(\"Location\
+        \ and notification permissions are present in AndroidManifest.xml\")\nPYMANIFEST\n"
+      working-directory: ${{ env.APP_DIR }}
+    - name: Sync Capacitor assets
+      run: npx cap sync android
+      working-directory: ${{ env.APP_DIR }}
+    - name: Build installable debug APK
+      shell: bash
+      run: 'set -euo pipefail
+
+        chmod +x android/gradlew
+
+        cd android
+
+        ./gradlew assembleDebug --no-daemon --stacktrace --console=plain
+
+        test -s app/build/outputs/apk/debug/app-debug.apk
+
+        '
+      working-directory: ${{ env.APP_DIR }}
+    - name: Upload APK artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: bazresyar-v3-debug-apk
+        path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
+        if-no-files-found: error
+        retention-days: 30
